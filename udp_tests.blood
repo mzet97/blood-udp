@@ -1,0 +1,171 @@
+// Live tests on the loopback interface: real sockets, real kernel queues. Each test binds
+// ephemeral ports, so they can run in parallel and never touch a DDS port. Nothing sleeps:
+// every test waits on readability through a reactor, as a real event loop does.
+
+fn lb() -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.LOCALHOST
+}
+
+fn data(buf: std.bytes.Bytes, p: blood_udp.Packet) -> [u8] {
+    buf.view_range(p.offset, p.offset + p.len)
+}
+
+fn text(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Receives until `want` datagrams are in `packets`, waiting on readability between drains.
+/// Returns how many datagrams were dropped for not fitting `max`.
+fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64, want: u64, mut packets: Vec<blood_udp.Packet>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let reactor = blood_udp.Reactor.open()?
+    defer blood_udp.Reactor.close(mut reactor)
+    blood_udp.Reactor.watch(mut reactor, fd, 1)?
+    let dropped: u64 = 0
+    let tries: u64 = 0
+    while packets.len() < want && tries < 100 {
+        let n = blood_udp.Reactor.wait(mut reactor, .Some(1_000_000_000))?
+        if n == 0 {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "no datagram arrived within a second")
+        }
+        dropped += blood_udp.recv_all(fd, mut into, max, mut packets)?
+        tries += 1
+    }
+    dropped
+}
+
+test "recv_all drains queued datagrams in order with offsets and senders" {
+    provide { std.sys.Host } {
+        let rx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb(), 0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb(), 0))?
+        defer std.sys.Net.close_quiet(move tx)
+        let rx_port = std.sys.Net.local_port(rx)?
+        let tx_port = std.sys.Net.local_port(tx)?
+        std.sys.Net.set_nonblocking(rx, true)?
+        let dest = std.sys.SocketAddr.v4(lb(), rx_port)
+        assert std.sys.Net.send_to(tx, dest, b"aa")? == 2
+        let nothing: Vec<u8> = []
+        assert std.sys.Net.send_to(tx, dest, nothing)? == 0
+        assert std.sys.Net.send_to(tx, dest, b"cccc")? == 4
+        let buf = std.bytes.Bytes.with_capacity(64)
+        let packets: Vec<blood_udp.Packet> = []
+        assert receive(rx, mut buf, 1024, 3, mut packets)? == 0
+        assert packets.len() == 3
+        let a = packets[0]
+        let b = packets[1]
+        let c = packets[2]
+        assert a.len == 2 && b.len == 0 && c.len == 4
+        assert a.offset == 0 && b.offset == a.offset + a.len && c.offset == b.offset + b.len
+        assert text(data(buf, a)) == "aa"
+        assert text(data(buf, c)) == "cccc"
+        for p in packets {
+            assert p.from.port() == tx_port
+            assert p.from.text() == "127.0.0.1:${tx_port}"
+        }
+        // the queue is empty now: Pending, nothing appended
+        let before = buf.len()
+        let more: Vec<blood_udp.Packet> = []
+        assert blood_udp.recv_all(rx, mut buf, 1024, mut more)? == 0
+        assert more.len() == 0 && buf.len() == before
+        assert blood_udp.recv_one(rx, mut buf, 1024)? is .Pending
+    }
+}
+
+test "a datagram above the room offered is dropped by the kernel and reported" {
+    provide { std.sys.Host } {
+        let rx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb(), 0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb(), 0))?
+        defer std.sys.Net.close_quiet(move tx)
+        std.sys.Net.set_nonblocking(rx, true)?
+        let dest = std.sys.SocketAddr.v4(lb(), std.sys.Net.local_port(rx)?)
+        let _ = std.sys.Net.send_to(tx, dest, b"0123456789")?
+        let _ = std.sys.Net.send_to(tx, dest, b"ok")?
+        let buf = std.bytes.Bytes.with_capacity(16)
+        buf.push_byte(0xff)
+        let packets: Vec<blood_udp.Packet> = []
+        // room for 8 octets: the 10-octet datagram is gone, the next one is still delivered
+        assert receive(rx, mut buf, 8, 1, mut packets)? == 1
+        assert packets.len() == 1 && packets[0].len == 2 && packets[0].offset == 1
+        assert text(data(buf, packets[0])) == "ok"
+        assert buf.len() == 3
+    }
+}
+
+test "the reactor reports readable sockets by token and timers by slot" {
+    provide { std.sys.Host } {
+        let rx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb(), 0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb(), 0))?
+        defer std.sys.Net.close_quiet(move tx)
+        std.sys.Net.set_nonblocking(rx, true)?
+        std.sys.Net.set_nonblocking(tx, true)?
+        let reactor = blood_udp.Reactor.open()?
+        defer blood_udp.Reactor.close(mut reactor)
+        blood_udp.Reactor.watch(mut reactor, rx, 7)?
+        // idle: the wait ends after the requested time with nothing to report
+        let t0 = std.sys.Clock.now()
+        let idle = blood_udp.Reactor.wait(mut reactor, .Some(30_000_000))?
+        let waited = std.sys.Clock.now() - t0
+        assert idle == 0
+        assert waited >= 25_000_000
+        // readable: the token comes back
+        let _ = std.sys.Net.send_to(tx, std.sys.SocketAddr.v4(lb(), std.sys.Net.local_port(rx)?), b"x")?
+        let n = blood_udp.Reactor.wait(mut reactor, .Some(1_000_000_000))?
+        assert n == 1
+        assert blood_udp.Reactor.event(reactor, 0) is .Readable { token: 7 }
+        // a socket stays readable while datagrams wait in it: read them before timing
+        let buf = std.bytes.Bytes.with_capacity(16)
+        let drained: Vec<blood_udp.Packet> = []
+        assert blood_udp.recv_all(rx, mut buf, 16, mut drained)? == 0
+        assert drained.len() == 1 && drained[0].len == 1
+        // timers: a deadline 40 ms ahead ends the wait early and is reported once
+        let due = std.sys.Clock.now() + 40_000_000
+        blood_udp.Reactor.set_timer(mut reactor, 3, .Some(due))
+        blood_udp.Reactor.set_timer(mut reactor, 9, .Some(due + 300_000_000))
+        assert blood_udp.Reactor.timer_due(reactor, 3) == .Some(due)
+        assert blood_udp.Reactor.next_deadline(reactor) == .Some(due)
+        let t1 = std.sys.Clock.now()
+        let fired = blood_udp.Reactor.wait(mut reactor, .Some(1_000_000_000))?
+        let took = std.sys.Clock.now() - t1
+        assert fired == 1
+        assert blood_udp.Reactor.event(reactor, 0) is .Timer { slot: 3 }
+        assert took >= 30_000_000 && took < 290_000_000
+        assert blood_udp.Reactor.timer_due(reactor, 3) == .None
+        assert blood_udp.Reactor.next_deadline(reactor) == .Some(due + 300_000_000)
+        // the other socket watched under another token; both kinds of event in one wait
+        blood_udp.Reactor.watch(mut reactor, tx, 11)?
+        let _ = std.sys.Net.send_to(rx, std.sys.SocketAddr.v4(lb(), std.sys.Net.local_port(tx)?), b"y")?
+        let both = blood_udp.Reactor.wait(mut reactor, .Some(1_000_000_000))?
+        // the datagram makes tx readable at once; the second timer is not due for another
+        // 260 ms, so only one event now unless the machine was slow enough to pass its deadline
+        assert both >= 1
+        let seen_readable = blood_udp.Reactor.event(reactor, 0) is .Readable { token: 11 }
+        assert seen_readable
+        if both == 2 {
+            assert blood_udp.Reactor.event(reactor, 1) is .Timer { slot: 9 }
+        }
+        // cancelling leaves nothing armed
+        blood_udp.Reactor.set_timer(mut reactor, 9, .None)
+        assert blood_udp.Reactor.next_deadline(reactor) == .None
+    }
+}
+
+test "joining a multicast group on loopback receives datagrams sent to the group" {
+    provide { std.sys.Host } {
+        let group = std.sys.Ipv4Addr.from_octets([239, 255, 0, 1])
+        let rx = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0))?
+        defer std.sys.Net.close_quiet(move rx)
+        std.sys.Net.join_multicast_v4(rx, group, lb())?
+        std.sys.Net.set_nonblocking(rx, true)?
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb(), 0))?
+        defer std.sys.Net.close_quiet(move tx)
+        let _ = std.sys.Net.send_to(tx, std.sys.SocketAddr.v4(group, std.sys.Net.local_port(rx)?), b"m")?
+        let buf = std.bytes.Bytes.with_capacity(16)
+        let packets: Vec<blood_udp.Packet> = []
+        assert receive(rx, mut buf, 16, 1, mut packets)? == 0
+        assert packets.len() == 1 && packets[0].len == 1
+        assert text(data(buf, packets[0])) == "m"
+        assert packets[0].from.text() == "127.0.0.1:${std.sys.Net.local_port(tx)?}"
+    }
+}

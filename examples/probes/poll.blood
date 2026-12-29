@@ -1,0 +1,31 @@
+namespace blood_udp_examples.probe_poll
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let rx = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let poll = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poll, rx.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+        let n0 = std.sys.Poll.wait(mut poll, mut events, .Some(20_000_000))?
+        blood_udp_examples.probes.say("poll idle: returned=$n0 out_len=${events.len()}")?
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move tx)
+        let _ = std.sys.Net.send_to(tx, std.sys.SocketAddr.localhost(std.sys.Net.local_port(rx)?), b"x")?
+        let n1 = std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000))?
+        blood_udp_examples.probes.say("poll after send: returned=$n1 out_len=${events.len()}")?
+        let n2 = std.sys.Poll.wait(mut poll, mut events, .Some(20_000_000))?
+        blood_udp_examples.probes.say("poll idle again: returned=$n2 out_len=${events.len()}")?
+        let h = std.sys.TimerHeap.new()
+        std.sys.TimerHeap.set(mut h, 3, .Some(std.sys.Clock.now() + 20_000_000))
+        std.sys.TimerHeap.set(mut h, 9, .Some(std.sys.Clock.now() + 200_000_000))
+        blood_udp_examples.probes.say("timers: next=${std.sys.TimerHeap.next(h)} due3=${std.sys.TimerHeap.due_of(h, 3)} due9=${std.sys.TimerHeap.due_of(h, 9)}")?
+        std.sys.Clock.sleep(std.time.millis(40))
+        let popped = std.sys.TimerHeap.pop_due(mut h, std.sys.Clock.now())
+        blood_udp_examples.probes.say("timers: pop_due=$popped next=${std.sys.TimerHeap.next(h)} due3=${std.sys.TimerHeap.due_of(h, 3)}")?
+        std.sys.Poll.close(mut poll)?
+        0u8
+    } catch {
+        e => { std.sys.Stdio.eprintln("probe_poll: $e"); 1 }
+    }
+}

@@ -1,5 +1,46 @@
 namespace blood_udp_examples
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(blood_udp.greet())?
+// Two sockets on loopback in one process: the receiver waits on a reactor, the sender sends
+// three datagrams, and the receiver drains them and prints what `recv_all` reports.
+
+fn data(buf: std.bytes.Bytes, p: blood_udp.Packet) -> [u8] {
+    buf.view_range(p.offset, p.offset + p.len)
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let lb = std.sys.Ipv4Addr.LOCALHOST
+    let rx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb, 0))?
+    defer std.sys.Net.close_quiet(move rx)
+    let tx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb, 0))?
+    defer std.sys.Net.close_quiet(move tx)
+    std.sys.Net.set_nonblocking(rx, true)?
+    let rx_port = std.sys.Net.local_port(rx)?
+    let reactor = blood_udp.Reactor.open()?
+    defer blood_udp.Reactor.close(mut reactor)
+    blood_udp.Reactor.watch(mut reactor, rx, 1)?
+    for i in 0..3 {
+        let _ = std.sys.Net.send_to(tx, std.sys.SocketAddr.v4(lb, rx_port), b"ping $i")?
+    }
+    blood_udp.Reactor.set_timer(mut reactor, 0, .Some(std.sys.Clock.now() + 500_000_000))
+    let n = blood_udp.Reactor.wait(mut reactor, .None)?
+    std.sys.Stdio.write_out("$n event(s)\n")?
+    for i in 0..n {
+        match blood_udp.Reactor.event(reactor, i) {
+            .Readable { token } => std.sys.Stdio.write_out("  socket $token readable\n")?,
+            .Timer { slot } => std.sys.Stdio.write_out("  timer $slot fired\n")?,
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let packets: Vec<blood_udp.Packet> = []
+    let dropped: Result<u64, std.sys.IoError> = try blood_udp.recv_all(rx, mut buf, 256, mut packets)
+    match dropped {
+        .Err(e) => std.sys.Stdio.write_out("recv failed: ${e.kind.message()}\n")?,
+        .Ok(dropped) => {
+            std.sys.Stdio.write_out("$dropped dropped, ${packets.len()} received\n")?
+            for p in packets {
+                let text = std.text.from_utf8_lossy(data(buf, p))
+                std.sys.Stdio.write_out("  ${blood_udp.Recv.text(blood_udp.Recv.Got(p))}: $text\n")?
+            }
+        },
+    }
 }

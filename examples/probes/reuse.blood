@@ -1,0 +1,102 @@
+// Can two UDP sockets share one port on this host (what multicast discovery needs when a
+// second DDS implementation runs on the same machine)? Compares bind_udp with socket+bind,
+// then checks whether both sockets receive a multicast datagram sent on loopback.
+
+namespace blood_udp_examples.probe_reuse
+
+/// socket + bind with the fd closed if the bind fails.
+fn socket_bound(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    let bound: Result<(), std.sys.IoError> = try std.sys.Net.bind(fd, addr)
+    match bound {
+        .Ok(_) => fd,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+fn bind_pair(label: str, via_socket: bool, port: u16) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let any = std.sys.SocketAddr.unspecified(port)
+    let first: Result<std.os.Fd, std.sys.IoError> = try {
+        if via_socket {
+            socket_bound(any)?
+        } else {
+            std.sys.bind_udp(any)?
+        }
+    }
+    match first {
+        .Err(e) => blood_udp_examples.probes.say("$label first_bind=${blood_udp_examples.probes.err_text(e)}")?,
+        .Ok(a) => {
+            defer std.sys.Net.close_quiet(move a)
+            let second: Result<std.os.Fd, std.sys.IoError> = try {
+                if via_socket {
+                    socket_bound(any)?
+                } else {
+                    std.sys.bind_udp(any)?
+                }
+            }
+            let verdict = match second {
+                .Ok(b) => {
+                    std.sys.Net.close_quiet(move b)
+                    "shared"
+                }
+                .Err(e) => blood_udp_examples.probes.err_text(e),
+            }
+            blood_udp_examples.probes.say("$label port=$port second_bind=$verdict")?
+        }
+    }
+}
+
+fn multicast_both(port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let lb = std.sys.Ipv4Addr.LOCALHOST
+    let any = std.sys.SocketAddr.unspecified(port)
+    let group = std.sys.Ipv4Addr.from_octets([239, 255, 0, 1])
+    let a: Result<std.os.Fd, std.sys.IoError> = try std.sys.bind_udp(any)
+    match a {
+        .Err(e) => blood_udp_examples.probes.say("reuse multicast first_bind=${blood_udp_examples.probes.err_text(e)}")?,
+        .Ok(a) => {
+            defer std.sys.Net.close_quiet(move a)
+            std.sys.Net.join_multicast_v4(a, group, lb)?
+            std.sys.Net.set_nonblocking(a, true)?
+            let b: Result<std.os.Fd, std.sys.IoError> = try std.sys.bind_udp(any)
+            match b {
+                .Err(e) => blood_udp_examples.probes.say("reuse multicast second_bind=${blood_udp_examples.probes.err_text(e)}")?,
+                .Ok(b) => {
+                    defer std.sys.Net.close_quiet(move b)
+                    std.sys.Net.join_multicast_v4(b, group, lb)?
+                    std.sys.Net.set_nonblocking(b, true)?
+                    let tx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb, 0))?
+                    defer std.sys.Net.close_quiet(move tx)
+                    let _ = std.sys.Net.send_to(tx, std.sys.SocketAddr.v4(group, port), b"m")?
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    let buf_a = std.bytes.Bytes.with_capacity(16)
+                    let buf_b = std.bytes.Bytes.with_capacity(16)
+                    let got_a: Result<std.sys.DatagramInfo, std.sys.IoError> = try std.sys.Net.recv_from(a, mut buf_a, 16)
+                    let got_b: Result<std.sys.DatagramInfo, std.sys.IoError> = try std.sys.Net.recv_from(b, mut buf_b, 16)
+                    let text_a = match got_a {
+                        .Ok(info) => "len:${info.len}",
+                        .Err(e) => blood_udp_examples.probes.err_text(e),
+                    }
+                    let text_b = match got_b {
+                        .Ok(info) => "len:${info.len}",
+                        .Err(e) => blood_udp_examples.probes.err_text(e),
+                    }
+                    blood_udp_examples.probes.say("reuse multicast first=$text_a second=$text_b")?
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    try {
+        bind_pair("reuse bind_udp", false, 17643)?
+        bind_pair("reuse socket+bind", true, 17644)?
+        multicast_both(17645)?
+        0u8
+    } catch {
+        e => { std.sys.Stdio.eprintln("probe_reuse: $e"); 1 }
+    }
+}

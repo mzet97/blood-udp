@@ -1,0 +1,177 @@
+namespace blood_udp
+
+// UDP/IPv4 transport on std.sys.Net: a receive that says what happened, a drain that keeps
+// packet offsets, and a reactor that waits on sockets and timers with one Poll. Sending is
+// std.sys.Net.send_to; nothing here wraps a one-line call.
+
+/// Largest payload a UDP/IPv4 datagram can carry.
+pub const MAX_DATAGRAM: u64 = 65507
+
+/// Datagrams one drain takes at most, so a flood cannot starve the timers.
+pub const RECV_BATCH: u64 = 256
+
+/// One datagram appended to a receive buffer: the sender and where its octets start.
+@derive(Copy)
+pub struct Packet {
+    pub from: std.sys.SocketAddr
+    pub offset: u64
+    pub len: u64
+}
+
+/// What one receive did.
+@derive(Copy)
+pub enum Recv {
+    /// A datagram arrived: `len` octets were appended at `offset`.
+    Got(Packet)
+    /// Nothing to read right now.
+    Pending
+    /// The next datagram did not fit the room the buffer offered; the kernel dropped it and
+    /// nothing was written.
+    TooLarge
+}
+
+/// Receives one datagram from a non-blocking socket into `into`, appended at its end. `max`
+/// is the room the buffer offers: a larger datagram is dropped by the kernel and reported
+/// `TooLarge`. An interrupted call reads as `Pending`.
+pub fn recv_one(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Recv needs { std.sys.Net } fails { std.sys.IoError } {
+    let offset = into.len()
+    let outcome: Result<std.sys.DatagramInfo, std.sys.IoError> = try std.sys.Net.recv_from(fd, mut into, max)
+    match outcome {
+        .Ok(info) => Recv.Got(Packet { from: info.addr, offset, len: info.len }),
+        .Err(e) => match e.kind {
+            std.sys.IoKind.WouldBlock => Recv.Pending,
+            std.sys.IoKind.Other(code) => if code == std.os.EMSGSIZE {
+                Recv.TooLarge
+            } else if code == std.os.EINTR {
+                Recv.Pending
+            } else {
+                fail e
+            },
+            _ => fail e,
+        },
+    }
+}
+
+pub fn Recv.text(r: Recv) -> str {
+    match r {
+        .Got(p) => "got ${p.len} octets from ${std.sys.SocketAddr.text(p.from)} at ${p.offset}",
+        .Pending => "pending",
+        .TooLarge => "too large, dropped",
+    }
+}
+
+/// Receives until the socket would block or RECV_BATCH datagrams were taken. Packets are
+/// appended to `out` in arrival order and their octets to `into`. Returns how many datagrams
+/// were dropped for not fitting `max`.
+pub fn recv_all(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64, mut out: Vec<Packet>) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let dropped: u64 = 0
+    let pending = false
+    while !pending && out.len() < RECV_BATCH {
+        match recv_one(fd, mut into, max)? {
+            .Got(p) => out.push(p),
+            .TooLarge => dropped += 1,
+            .Pending => pending = true,
+        }
+    }
+    dropped
+}
+
+/// What `Reactor.wait` reports.
+@derive(Copy)
+pub enum Event {
+    /// A watched socket has datagrams to read.
+    Readable { token: u64 }
+    /// A timer set with `Reactor.set_timer` reached its deadline.
+    Timer { slot: u64 }
+}
+
+/// Waits on watched sockets and timers with one Poll. Deadlines are nanoseconds of the
+/// monotonic clock (`std.sys.Clock.now()`).
+pub struct Reactor {
+    poller: std.sys.Poller
+    timers: std.sys.TimerHeap
+    events: Vec<std.sys.PollEvent>
+    fired: Vec<u64>
+    readable: u64
+}
+
+pub fn Reactor.open() -> Reactor needs { std.sys.Poll } fails { std.sys.IoError } {
+    let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    Reactor { poller: std.sys.Poll.open()?, timers: std.sys.TimerHeap.new(), events, fired: [], readable: 0 }
+}
+
+/// Reports `token` when `fd` is readable. Watching again with a new token replaces the old one.
+pub fn Reactor.watch(mut r: Reactor, fd: std.os.Fd, token: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut r.poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => {
+            // already watched: change the token instead
+            let again: Result<(), std.sys.IoError> = try std.sys.Poll.modify_fd(mut r.poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+            match again {
+                .Ok(_) => (),
+                .Err(e2) => fail e2,
+            }
+        },
+    }
+}
+
+/// Arms (`Some(deadline)`) or cancels (`None`) timer number `slot`.
+pub fn Reactor.set_timer(mut r: Reactor, slot: u64, due_ns: Option<u64>) {
+    std.sys.TimerHeap.set(mut r.timers, slot, due_ns)
+}
+
+pub fn Reactor.timer_due(r: Reactor, slot: u64) -> Option<u64> {
+    std.sys.TimerHeap.due_of(r.timers, slot)
+}
+
+/// The earliest armed deadline, if any.
+pub fn Reactor.next_deadline(r: Reactor) -> Option<u64> {
+    std.sys.TimerHeap.next(r.timers)
+}
+
+/// Blocks until a watched socket is readable, a timer is due, or `max_wait_ns` passes;
+/// returns how many events `Reactor.event` will report. Never waits past the next deadline.
+pub fn Reactor.wait(mut r: Reactor, max_wait_ns: Option<u64>) -> u64 needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let timeout = match std.sys.TimerHeap.next(r.timers) {
+        .Some(due) => {
+            let left = if due > now { due - now } else { 0 }
+            match max_wait_ns {
+                .Some(max) => Option.Some(if left < max { left } else { max }),
+                .None => Option.Some(left),
+            }
+        }
+        .None => max_wait_ns,
+    }
+    // Poll.wait appends to `out` and returns its length: clear it or stale events come back.
+    r.events.clear()
+    r.readable = std.sys.Poll.wait(mut r.poller, mut r.events, timeout)?
+    r.fired.clear()
+    let finished = false
+    while !finished {
+        match std.sys.TimerHeap.pop_due(mut r.timers, std.sys.Clock.now()) {
+            .Some(slot) => r.fired.push(slot),
+            .None => finished = true,
+        }
+    }
+    r.readable + r.fired.len()
+}
+
+/// Event `index` of the last wait: readable sockets first, in Poll's order, then timers.
+pub fn Reactor.event(r: Reactor, index: u64) -> Event {
+    let n = r.readable
+    if index < n {
+        return Event.Readable { token: r.events[index].token.raw }
+    }
+    Event.Timer { slot: r.fired[index - n] }
+}
+
+/// Releases the poller; a failure at that point has nothing left to report to.
+pub fn Reactor.close(mut r: Reactor) needs { std.sys.Poll } {
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut r.poller)
+    match outcome {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
