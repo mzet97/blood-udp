@@ -1,0 +1,42 @@
+// Non-blocking receive reports `WouldBlock`; `Poll.wait` honors a timeout and reports readability.
+// Prints one line per check and exits `1` when an expectation fails.
+
+namespace blood_udp_examples.probe_nonblocking
+
+fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let lb = blood_udp_examples.probes.loopback()
+    let rx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb, 0))?
+    defer std.sys.Net.close_quiet(move rx)
+    let tx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb, 0))?
+    defer std.sys.Net.close_quiet(move tx)
+    let port = std.sys.Net.local_port(rx)?
+    std.sys.Net.set_nonblocking(rx, true)?
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let blocked: Result<std.sys.DatagramInfo, std.sys.IoError> = try std.sys.Net.recv_from(rx, mut buf, 1024)
+    let blocked_ok = blocked.is_err() && match blocked {
+        .Err(e) => e.kind is std.sys.IoKind.WouldBlock,
+        .Ok(_) => false,
+    }
+    blood_udp_examples.probes.say("nonblocking recv_without_data_would_block=$blocked_ok")?
+    let poll = std.sys.Poll.open()?
+    let events = Vec.with_capacity(std.sys.POLL_BATCH)
+    std.sys.Poll.register_fd(mut poll, rx.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let t0 = std.sys.Clock.now()
+    let n0 = std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000))?
+    let waited = std.sys.Clock.now() - t0
+    blood_udp_examples.probes.say("poll timeout_events=$n0 waited_ns=$waited requested_ns=50000000")?
+    let _ = std.sys.Net.send_to(tx, std.sys.SocketAddr.v4(lb, port), b"ping")?
+    let n1 = std.sys.Poll.wait(mut poll, mut events, .Some(1000_000_000))?
+    let readable = n1 > 0 && events[0].readable
+    let token = if n1 > 0 { events[0].token.raw } else { 0 }
+    let got = std.sys.Net.recv_from(rx, mut buf, 1024)?
+    blood_udp_examples.probes.say("poll after_send events=$n1 readable=$readable token=$token recv_len=${got.len} data=${blood_udp_examples.probes.hex(buf.view_of())}")?
+    std.sys.Poll.close(mut poll)?
+    if !(blocked_ok && n0 == 0 && readable && token == 1 && got.len == 4) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "probe_nonblocking")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    try { run()?; 0 } catch { e => { std.sys.Stdio.eprintln("probe_nonblocking: $e"); 1 } }
+}

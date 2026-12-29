@@ -1,0 +1,45 @@
+// Shared helpers for the M0 platform probes. Each probe lives in its own namespace because
+// only `main` may carry `needs` as a binary entry. The observed results are recorded in
+// BloodDDS `docs/environment.md`.
+
+namespace blood_udp_examples.probes
+
+pub fn loopback() -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+/// Lower-case hex of `bytes`.
+pub fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// An `IoError` as text, keeping the numeric code of `.Other`.
+pub fn err_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        .Other(code) => "other:$code",
+        _ => e.kind.message(),
+    }
+}
+
+/// `ok` or the error text.
+pub fn res_text(r: Result<(), std.sys.IoError>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => err_text(e),
+    }
+}
+
+test "hex renders lower case bytes" {
+    assert hex(b"\x00\x0f\xff") == "000fff"
+}

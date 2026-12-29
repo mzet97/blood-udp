@@ -1,0 +1,21 @@
+// Monotonic clock for deadlines and the wall clock for sample timestamps.
+// Prints one line per check and exits `1` when an expectation fails.
+
+namespace blood_udp_examples.probe_clock
+
+fn run() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let t0 = std.sys.Clock.now()
+    std.sys.Clock.sleep(std.time.millis(5))
+    let t1 = std.sys.Clock.now()
+    let monotonic_ok = t1 > t0
+    blood_udp_examples.probes.say("clock monotonic=$monotonic_ok delta_ns=${t1 - t0} after_sleep_ms=5")?
+    let wall = std.sys.Clock.wall()
+    blood_udp_examples.probes.say("clock wall_ns=${wall.ns}")?
+    if !monotonic_ok {
+        fail std.sys.io(std.sys.IoKind.Invalid, "probe_clock")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    try { run()?; 0 } catch { e => { std.sys.Stdio.eprintln("probe_clock: $e"); 1 } }
+}

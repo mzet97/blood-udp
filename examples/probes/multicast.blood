@@ -1,0 +1,58 @@
+// Multicast group membership and port sharing. This probe reports what the platform does
+// rather than asserting: the result depends on the network mode of the host.
+
+namespace blood_udp_examples.probe_multicast
+
+fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let group = std.sys.Ipv4Addr.from_octets([239, 255, 0, 1])
+    let any = std.sys.Ipv4Addr.UNSPECIFIED
+    let port: u16 = 7400
+    let first: Result<std.os.Fd, std.sys.IoError> = try std.sys.bind_udp(std.sys.SocketAddr.v4(any, port))
+    match first {
+        .Err(e) => blood_udp_examples.probes.say("multicast bind_port_$port=${blood_udp_examples.probes.err_text(e)}")?,
+        .Ok(rx) => {
+            defer std.sys.Net.close_quiet(move rx)
+            blood_udp_examples.probes.say("multicast bind_port_$port=ok")?
+            let second: Result<std.os.Fd, std.sys.IoError> = try std.sys.bind_udp(std.sys.SocketAddr.v4(any, port))
+            match second {
+                .Ok(dup) => {
+                    std.sys.Net.close_quiet(move dup)
+                    blood_udp_examples.probes.say("multicast second_bind_same_port=ok_shared")?
+                },
+                .Err(e) => blood_udp_examples.probes.say("multicast second_bind_same_port=${blood_udp_examples.probes.err_text(e)}")?,
+            }
+            let lb = blood_udp_examples.probes.loopback()
+            let join_lb: Result<(), std.sys.IoError> = try std.sys.Net.join_multicast_v4(rx, group, lb)
+            blood_udp_examples.probes.say("multicast join_interface_loopback=${blood_udp_examples.probes.res_text(join_lb)}")?
+            let addrs = std.sys.Net.local_addrs()?
+            for a in addrs {
+                blood_udp_examples.probes.say("multicast local_addr=${a.text()}")?
+            }
+            for a in addrs {
+                if a.bits() != lb.bits() {
+                    let joined: Result<(), std.sys.IoError> = try std.sys.Net.join_multicast_v4(rx, group, a)
+                    blood_udp_examples.probes.say("multicast join_interface_${a.text()}=${blood_udp_examples.probes.res_text(joined)}")?
+                }
+            }
+            let tx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb, 0))?
+            defer std.sys.Net.close_quiet(move tx)
+            let poll = std.sys.Poll.open()?
+            let events = Vec.with_capacity(std.sys.POLL_BATCH)
+            std.sys.Poll.register_fd(mut poll, rx.borrow(), std.sys.Token { raw: 7 }, std.sys.Interest.of(.Readable))?
+            let _ = std.sys.Net.send_to(tx, std.sys.SocketAddr.v4(group, port), b"mcast")?
+            let n = std.sys.Poll.wait(mut poll, mut events, .Some(500_000_000))?
+            if n > 0 {
+                let buf = std.bytes.Bytes.with_capacity(64)
+                let info = std.sys.Net.recv_from(rx, mut buf, 1024)?
+                blood_udp_examples.probes.say("multicast received_from=${info.addr.text()} len=${info.len} data=${blood_udp_examples.probes.hex(buf.view_of())}")?
+            } else {
+                blood_udp_examples.probes.say("multicast received=none_within_500ms")?
+            }
+            std.sys.Poll.close(mut poll)?
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    try { run()?; 0 } catch { e => { std.sys.Stdio.eprintln("probe_multicast: $e"); 1 } }
+}

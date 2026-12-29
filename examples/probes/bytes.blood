@@ -1,0 +1,38 @@
+// Bytes, integers, hash and environment: the primitives the wire codecs build on.
+// Prints one line per check and exits `1` when an expectation fails.
+
+namespace blood_udp_examples.probe_bytes
+
+fn run() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u32_le(0x0102_0304)
+    b.push_u16_be(0x0506)
+    let v = b.view_of()
+    let le_ok = v[0] == 4 && v[1] == 3 && v[2] == 2 && v[3] == 1
+    let be_ok = v[4] == 5 && v[5] == 6
+    blood_udp_examples.probes.say("bytes push_u32_le=$le_ok push_u16_be=$be_ok len=${b.len()}")?
+    b.put_u32_be(0, 0x0102_0304)
+    let w = b.view_of()
+    let put_ok = w[0] == 1 && w[1] == 2 && w[2] == 3 && w[3] == 4
+    blood_udp_examples.probes.say("bytes put_u32_be=$put_ok")?
+    let x: u32 = 0xDEAD_BEEF
+    let narrow_ok = x.to_u8() == 0xEF
+    let sign_ok = x.to_i8().to_i32() == -17
+    let wide_ok = x.to_u64() == 3735928559
+    let swap_ok = x.swap_bytes() == 0xEFBE_ADDE
+    blood_udp_examples.probes.say("ints narrow=$narrow_ok sign_extend=$sign_ok widen=$wide_ok swap_bytes=$swap_ok")?
+    let shift_ok = (1u64 << 40) == 1099511627776 && (-8i64 >> 1) == -4
+    blood_udp_examples.probes.say("ints shift_and_arith=$shift_ok")?
+    let digest_hex = blood_udp_examples.probes.hex(std.crypto.md5("abc"))
+    let md5_ok = digest_hex == "900150983cd24fb0d6963f7d28e17f72"
+    blood_udp_examples.probes.say("md5 abc=$digest_hex ok=$md5_ok")?
+    let home = std.sys.Env.var("HOME") ?? "<unset>"
+    blood_udp_examples.probes.say("env HOME_set=${home != "<unset>"}")?
+    if !(le_ok && be_ok && put_ok && narrow_ok && sign_ok && wide_ok && swap_ok && shift_ok && md5_ok) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "probe_bytes")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    try { run()?; 0 } catch { e => { std.sys.Stdio.eprintln("probe_bytes: $e"); 1 } }
+}

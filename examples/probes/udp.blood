@@ -1,0 +1,66 @@
+// UDP on loopback: ephemeral ports, truncation, append semantics, peer address, empty datagram.
+// Prints one line per check and exits `1` when an expectation fails.
+
+namespace blood_udp_examples.probe_udp
+
+fn run() needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let lb = blood_udp_examples.probes.loopback()
+    let a = std.sys.bind_udp(std.sys.SocketAddr.v4(lb, 0))?
+    defer std.sys.Net.close_quiet(move a)
+    let b = std.sys.bind_udp(std.sys.SocketAddr.v4(lb, 0))?
+    defer std.sys.Net.close_quiet(move b)
+    let pa = std.sys.Net.local_port(a)?
+    let pb = std.sys.Net.local_port(b)?
+    let ephemeral_ok = pa != 0 && pb != 0 && pa != pb
+    blood_udp_examples.probes.say("udp bind_ephemeral=$ephemeral_ok port_a=$pa port_b=$pb")?
+    // A datagram larger than `max` must fail without touching the buffer. The probe then
+    // checks whether the failed receive consumed the datagram: a transport must know this
+    // to size its receive buffer.
+    let _ = std.sys.Net.send_to(a, std.sys.SocketAddr.v4(lb, pb), b"0123456789")?
+    std.sys.Clock.sleep(std.time.millis(50))
+    let buf = std.bytes.Bytes.with_capacity(64)
+    buf.push_str("xx")
+    let truncated: Result<std.sys.DatagramInfo, std.sys.IoError> = try std.sys.Net.recv_from(b, mut buf, 8)
+    let trunc_text = match truncated {
+        .Ok(info) => "accepted:${info.len}",
+        .Err(e) => blood_udp_examples.probes.err_text(e),
+    }
+    let trunc_ok = truncated.is_err() && buf.len() == 2
+    std.sys.Net.set_nonblocking(b, true)?
+    let after: Result<std.sys.DatagramInfo, std.sys.IoError> = try std.sys.Net.recv_from(b, mut buf, 1024)
+    let consumed = after.is_err() && match after {
+        .Err(e) => e.kind is std.sys.IoKind.WouldBlock,
+        .Ok(_) => false,
+    }
+    if after.is_ok() {
+        buf.truncate(2)
+    }
+    blood_udp_examples.probes.say("udp oversize_datagram=$trunc_text buffer_untouched=${buf.len() == 2} emsgsize=${std.os.EMSGSIZE} oversize_consumed=$consumed")?
+    // Normal delivery: the datagram lands at the end of `into` and reports the sender.
+    std.sys.Net.set_nonblocking(b, false)?
+    let _ = std.sys.Net.send_to(a, std.sys.SocketAddr.v4(lb, pb), b"0123456789")?
+    std.sys.Clock.sleep(std.time.millis(50))
+    let info = std.sys.Net.recv_from(b, mut buf, 1024)?
+    let v = buf.view_of()
+    let append_ok = v[0] == 'x' && v[1] == 'x' && v[2] == '0' && v[3] == '1'
+    let len_ok = info.len == 10
+    let from_ok = match info.addr.ip() {
+        .V4(ip) => ip.bits() == lb.bits() && info.addr.port() == pa,
+        _ => false,
+    }
+    blood_udp_examples.probes.say("udp recv appends_at_end=$append_ok len=$len_ok peer_addr_and_port=$from_ok data=${blood_udp_examples.probes.hex(buf.view_range(2, buf.len()))}")?
+    // An empty datagram is valid, not end of stream.
+    let nothing: Vec<u8> = []
+    let _ = std.sys.Net.send_to(a, std.sys.SocketAddr.v4(lb, pb), nothing)?
+    std.sys.Clock.sleep(std.time.millis(50))
+    let empty_buf = std.bytes.Bytes.with_capacity(16)
+    let empty = std.sys.Net.recv_from(b, mut empty_buf, 1024)?
+    blood_udp_examples.probes.say("udp empty_datagram_len=${empty.len} valid=${empty.len == 0}")?
+    if !(ephemeral_ok && trunc_ok && append_ok && len_ok && from_ok) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "probe_udp")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    try { run()?; 0 } catch { e => { std.sys.Stdio.eprintln("probe_udp: $e"); 1 } }
+}
