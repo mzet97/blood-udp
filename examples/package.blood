@@ -1,0 +1,8 @@
+Package {
+    name: "blood_udp_examples"
+    version: "0.1.0"
+    entry: "blood_udp_examples.main"
+    deps: [
+        Dep { name: "blood_udp", source: .Path { path: ".." } }
+    ]
+}
