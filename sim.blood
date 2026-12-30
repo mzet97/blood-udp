@@ -1,0 +1,241 @@
+namespace blood_udp
+
+// An in-memory network for tests and simulations. Endpoints are numbers, time is a counter
+// that moves only when `advance_to` says so, and every fault is scripted: nothing here touches
+// a socket or a clock, so a scenario is deterministic and reads as a story.
+
+/// A datagram on the wire, waiting for its time.
+struct WireSlot {
+    due_ns: u64
+    seq: u64
+    from: u64
+    to: u64
+    bytes: Vec<u8>
+}
+
+/// One receiving endpoint: its queue and how many datagrams it holds at most (0 = any).
+struct Inbox {
+    endpoint: u64
+    capacity: u64
+    queue: Vec<Vec<u8>>
+}
+
+/// The faults planned for the next datagram sent.
+@derive(Copy)
+struct Plan {
+    lose: bool
+    copies: u64
+    delay_ns: u64
+    /// An absolute time the datagram is held until; 0 = none.
+    hold_until: u64
+}
+
+/// What became of every datagram the network was given.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Accepted for delivery (an unreachable destination is not counted).
+    pub sent: u64
+    /// Put into an endpoint's queue.
+    pub delivered: u64
+    /// Dropped by a planned loss or a cut link.
+    pub lost: u64
+    /// Extra copies delivered.
+    pub duplicated: u64
+    /// Dropped because the destination's queue was full.
+    pub overflowed: u64
+    /// Sent to an endpoint that does not exist.
+    pub unreachable: u64
+}
+
+/// The simulated network. Time is nanoseconds of a virtual clock that starts at `now_ns`
+/// and never goes backwards.
+pub struct Network {
+    pub now_ns: u64
+    inboxes: Vec<Inbox>
+    /// Kept in (due, sequence) order.
+    wire: Vec<WireSlot>
+    seq: u64
+    next_endpoint: u64
+    plan: Plan
+    /// The two ends of a cut link; 0 = no cut.
+    cut_a: u64
+    cut_b: u64
+    pub stats: Stats
+}
+
+pub fn Network.new(now_ns: u64) -> Network {
+    Network {
+        now_ns,
+        inboxes: Vec.new<Inbox>(),
+        wire: Vec.new<WireSlot>(),
+        seq: 0,
+        next_endpoint: 1,
+        plan: Plan { lose: false, copies: 1, delay_ns: 0, hold_until: 0 },
+        cut_a: 0,
+        cut_b: 0,
+        stats: Stats { sent: 0, delivered: 0, lost: 0, duplicated: 0, overflowed: 0, unreachable: 0 },
+    }
+}
+
+/// Binds a new endpoint; they are numbered from 1.
+pub fn Network.open(mut n: Network) -> u64 {
+    let id = n.next_endpoint
+    n.next_endpoint += 1
+    n.inboxes.push(Inbox { endpoint: id, capacity: 0, queue: Vec.new<Vec<u8>>() })
+    id
+}
+
+fn inbox_index(n: Network, endpoint: u64) -> Option<u64> {
+    for i in 0..n.inboxes.len() {
+        if n.inboxes[i].endpoint == endpoint {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// How many datagrams an endpoint holds at most; 0 is any number.
+pub fn Network.set_capacity(mut n: Network, endpoint: u64, capacity: u64) {
+    match inbox_index(n, endpoint) {
+        .Some(i) => n.inboxes[i].capacity = capacity,
+        .None => (),
+    }
+}
+
+/// Datagrams waiting in an endpoint's queue.
+pub fn Network.pending(n: Network, endpoint: u64) -> u64 {
+    match inbox_index(n, endpoint) {
+        .Some(i) => n.inboxes[i].queue.len(),
+        .None => 0,
+    }
+}
+
+/// Datagrams accepted but not yet delivered.
+pub fn Network.on_wire(n: Network) -> u64 {
+    n.wire.len()
+}
+
+// Faults. Each plan applies to the next datagram sent and is cleared by it.
+
+pub fn Network.lose_next(mut n: Network) {
+    n.plan.lose = true
+}
+
+pub fn Network.duplicate_next(mut n: Network) {
+    n.plan.copies = 2
+}
+
+/// The next datagram is due `ns` from now instead of now.
+pub fn Network.delay_next(mut n: Network, ns: u64) {
+    n.plan.delay_ns = ns
+}
+
+/// The next datagram is held until the absolute time `until_ns`, so later ones pass it.
+pub fn Network.hold_next(mut n: Network, until_ns: u64) {
+    n.plan.hold_until = until_ns
+}
+
+/// The tape decides: about `percent` (0..100) of the datagrams planned this way are lost.
+pub fn Network.lose_next_with(mut n: Network, percent: u64, mut t: std.Tape) {
+    if t.pick(100) < percent {
+        n.plan.lose = true
+    }
+}
+
+/// Cuts the link between `a` and `b`, both ways, until `Network.link_up`.
+pub fn Network.link_down(mut n: Network, a: u64, b: u64) {
+    n.cut_a = a
+    n.cut_b = b
+}
+
+pub fn Network.link_up(mut n: Network) {
+    n.cut_a = 0
+    n.cut_b = 0
+}
+
+fn is_cut(n: Network, from: u64, to: u64) -> bool {
+    n.cut_a != 0 && ((n.cut_a == from && n.cut_b == to) || (n.cut_a == to && n.cut_b == from))
+}
+
+fn queue(mut n: Network, from: u64, to: u64, move bytes: Vec<u8>, due_ns: u64) {
+    n.wire.push(WireSlot { due_ns, seq: n.seq, from, to, bytes })
+    n.seq += 1
+    // Sends are mostly in time order, so the new slot usually stays at the end; when it is
+    // due earlier than what is already waiting, it bubbles to its place.
+    let j = n.wire.len() - 1
+    let settling = true
+    while settling && j > 0 {
+        if n.wire[j - 1].due_ns > n.wire[j].due_ns {
+            n.wire.swap(j - 1, j)
+        } else {
+            settling = false
+        }
+        j -= 1
+    }
+}
+
+/// Gives the network a datagram from `from` to `to`. The plan applies to it and is cleared. An
+/// endpoint that does not exist is unreachable; a cut link or a planned loss drops it; the
+/// copies go on the wire due now plus the delay, or at the hold time. Nothing is delivered
+/// until time advances.
+pub fn Network.send(mut n: Network, from: u64, to: u64, move bytes: Vec<u8>) {
+    match inbox_index(n, to) {
+        .None => n.stats.unreachable += 1,
+        .Some(_) => {
+            n.stats.sent += 1
+            if is_cut(n, from, to) || n.plan.lose {
+                n.stats.lost += 1
+            } else {
+                let due = if n.plan.hold_until != 0 { n.plan.hold_until } else { n.now_ns + n.plan.delay_ns }
+                for k in 1..n.plan.copies {
+                    n.stats.duplicated += 1
+                    queue(mut n, from, to, move bytes.view_of().to_vec(), due)
+                }
+                queue(mut n, from, to, move bytes, due)
+            }
+        },
+    }
+    n.plan = Plan { lose: false, copies: 1, delay_ns: 0, hold_until: 0 }
+}
+
+fn deliver(mut n: Network, move slot: WireSlot) {
+    match inbox_index(n, slot.to) {
+        .Some(i) => {
+            let cap = n.inboxes[i].capacity
+            if cap != 0 && n.inboxes[i].queue.len() >= cap {
+                n.stats.overflowed += 1
+            } else {
+                n.inboxes[i].queue.push(move slot.bytes)
+                n.stats.delivered += 1
+            }
+        },
+        .None => n.stats.unreachable += 1,
+    }
+}
+
+/// Moves the clock to `t_ns` — never backwards — and delivers everything due by then, in
+/// (due, sequence) order, into the destination's queue unless that is full.
+pub fn Network.advance_to(mut n: Network, t_ns: u64) {
+    if t_ns > n.now_ns {
+        n.now_ns = t_ns
+    }
+    let going = true
+    while going && n.wire.len() > 0 {
+        if n.wire[0].due_ns > n.now_ns {
+            going = false
+        } else {
+            match n.wire.try_remove(0) {
+                .Some(slot) => deliver(mut n, slot),
+                .None => going = false,
+            }
+        }
+    }
+}
+
+/// Takes the next datagram of an endpoint, oldest first.
+pub fn Network.poll(mut n: Network, endpoint: u64) -> Option<Vec<u8>> {
+    match inbox_index(n, endpoint) {
+        .Some(i) => n.inboxes[i].queue.try_remove(0),
+        .None => Option<Vec<u8>>.None,
+    }
+}

@@ -7,15 +7,15 @@ timers with one `Poll` — pure Blood, `std` only, no C code, no FFI. Sending an
 
 ## Status
 
-The live transport is implemented and tested on real loopback sockets (6 tests, none of them
-sleeping: five on fixed scenarios, one seeded over random datagram sizes and senders). The
-in-memory transport with programmable failures is planned. Pre-alpha: the API can change
-until 1.0. See [CHANGELOG.md](CHANGELOG.md).
+The live transport is implemented and tested on real loopback sockets, and so is the
+simulated one: an in-memory network with scripted faults and a virtual clock (14 tests: six on
+real sockets, none of them sleeping, eight on the simulated network, two seeded in total).
+Pre-alpha: the API can change until 1.0. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
 ```sh
-blood pkg add github:mzet97/blood-udp@v0.1.0 --name blood_udp
+blood pkg add github:mzet97/blood-udp@v0.2.0 --name blood_udp --caps .Net,.Clock
 blood pkg lock
 ```
 
@@ -66,6 +66,40 @@ for i in 0..n {
   never sleeps past the next deadline. Events come back as `Readable { token }` and
   `Timer { slot }`; a timer fires once.
 
+## The simulated network
+
+`Network` is a datagram network in memory for protocol code that is written as transitions:
+endpoints are numbers, time is a counter that moves only when a test moves it, and every fault
+is scripted, so a scenario is deterministic. No socket and no clock are touched; the
+simulated network needs no capability grant (the package as a whole still does, because of the
+live transport).
+
+```blood
+let n = blood_udp.Network.new(0)          // the virtual clock starts at 0 ns
+let a = n.open()                          // endpoints are numbered from 1
+let b = n.open()
+n.set_capacity(b, 4)                      // at most 4 datagrams wait in b (0 = any)
+
+n.lose_next()                             // the next datagram is lost
+n.send(a, b, [1, 2, 3])
+n.hold_next(5_000_000_000)                // the next one is held until t = 5 s …
+n.send(a, b, [4])
+n.send(a, b, [5])                         // … so this one passes it
+n.advance_to(1_000_000_000)               // deliver what is due by t = 1 s
+match n.poll(b) { .Some(bytes) => inspect(bytes), .None => () }   // [5]
+n.link_down(a, b)                         // a cut link, both ways, until link_up()
+n.stats.delivered                         // sent, delivered, lost, duplicated, overflowed, unreachable
+```
+
+- `send` applies the plan to exactly one datagram and clears it: `lose_next`,
+  `duplicate_next`, `delay_next(ns)`, `hold_next(until_ns)`, `lose_next_with(percent, tape)`
+  for a seeded loss rate.
+- `advance_to(t)` never moves the clock backwards and delivers in (due, sequence) order; a
+  destination whose queue is full loses the datagram (`overflowed`), as a full socket buffer
+  would; an endpoint that does not exist is `unreachable` and is not counted as sent.
+- `poll` takes the oldest datagram of an endpoint; `pending` and `on_wire` say how much is
+  waiting.
+
 ## Platform notes (Blood 0.0.26, Linux)
 
 - `std.sys.Poll.wait` appends to the event vector and returns its length without clearing it;
@@ -91,9 +125,9 @@ for i in 0..n {
 
 ## Not yet
 
-- An in-memory transport with programmable loss, duplication, delay, reordering and saturation,
-  and a virtual clock, so protocol code runs the same transitions in production and tests.
 - IPv6.
+- Random delay and reordering as a rate (today they are scripted per datagram or chosen by
+  the test with `std.Tape`).
 
 ## Development
 

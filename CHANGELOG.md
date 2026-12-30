@@ -6,7 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-29
+## [0.2.0] - 2026-12-29
+
+### Added
+- `Network`: a simulated datagram network in memory with a virtual clock and scripted faults.
+  Endpoints are opened with `open` and numbered from 1; `send`/`advance_to`/`poll`; per-datagram
+  plans `lose_next`, `duplicate_next`, `delay_next`, `hold_next` and `lose_next_with` (seeded);
+  `link_down`/`link_up` for a cut link; `set_capacity` for a bounded inbox; `Stats` with sent,
+  delivered, lost, duplicated, overflowed and unreachable; `pending` and `on_wire`.
+- Eight tests of the simulated network: delivery in time order and per endpoint, the clock
+  never going backwards, reordering by hold and by delay, a lost datagram, a duplicated one, a
+  cut link and its restoration, saturation of a bounded inbox, an unreachable endpoint, and a
+  seeded run with about a third of the datagrams lost in which what survives arrives whole,
+  once, in order per sender, and every datagram is accounted for.
+
+[0.2.0]: https://github.com/mzet97/blood-udp/releases/tag/v0.2.0
+[0.1.0]: https://github.com/mzet97/blood-udp/releases/tag/v0.1.0
 
 ### Added
 - `recv_one`: one non-blocking receive classified as `Got`, `Pending` or `TooLarge`, with the

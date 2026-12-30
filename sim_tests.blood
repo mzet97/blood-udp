@@ -1,0 +1,219 @@
+// The in-memory network: no socket, no clock. Time moves only when a test moves it, and
+// every fault is scripted, so a scenario reads as a story and never flakes.
+
+fn bytes(n: u8) -> Vec<u8> {
+    [n, n, n, n]
+}
+
+fn first(v: Vec<u8>) -> u8 {
+    v[0]
+}
+
+fn is_none(v: Option<Vec<u8>>) -> bool {
+    match v {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+fn is_one(v: Option<Vec<u8>>, n: u8) -> bool {
+    match v {
+        .Some(x) => x.len() == 1 && x[0] == n,
+        .None => false,
+    }
+}
+
+fn is_bytes(v: Option<Vec<u8>>, n: u8) -> bool {
+    match v {
+        .Some(x) => x.len() == 4 && x[0] == n && x[3] == n,
+        .None => false,
+    }
+}
+
+/// Opens `count` endpoints and returns them.
+fn endpoints(count: u64) -> (blood_udp.Network, Vec<u64>) {
+    let n = blood_udp.Network.new(1000)
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in 0..count {
+        out.push(n.open())
+    }
+    (n, out)
+}
+
+test "a datagram is delivered when time reaches it, in order, to its endpoint only" {
+    let (n, e) = endpoints(3)
+    let a = e[0]
+    let b = e[1]
+    let c = e[2]
+    n.send(a, b, bytes(1))
+    n.send(a, b, bytes(2))
+    // Nothing moves until time does.
+    assert n.pending(b) == 0
+    n.advance_to(1000)
+    assert n.pending(b) == 2 && n.pending(c) == 0
+    assert is_bytes(n.poll(b), 1)
+    assert is_bytes(n.poll(b), 2)
+    assert is_none(n.poll(b))
+    // Time never goes backwards: an earlier request leaves the clock where it is.
+    n.advance_to(500)
+    assert n.now_ns == 1000
+    assert n.stats.sent == 2 && n.stats.delivered == 2 && n.stats.lost == 0
+}
+
+test "a datagram held until a later time arrives after the ones sent behind it (reordering)" {
+    let (n, e) = endpoints(2)
+    let a = e[0]
+    let b = e[1]
+    n.hold_next(5000)
+    n.send(a, b, bytes(1))
+    n.send(a, b, bytes(2))
+    n.send(a, b, bytes(3))
+    n.advance_to(1000)
+    assert n.pending(b) == 2
+    assert is_bytes(n.poll(b), 2)
+    assert is_bytes(n.poll(b), 3)
+    assert n.on_wire() == 1
+    n.advance_to(5000)
+    assert is_bytes(n.poll(b), 1)
+    // A relative delay does the same from the moment of sending.
+    n.delay_next(2500)
+    n.send(a, b, bytes(4))
+    n.send(a, b, bytes(5))
+    n.advance_to(5000)
+    assert is_bytes(n.poll(b), 5)
+    n.advance_to(7500)
+    assert is_bytes(n.poll(b), 4)
+}
+
+test "a lost datagram never arrives, is counted, and the plan applies to one datagram only" {
+    let (n, e) = endpoints(2)
+    let a = e[0]
+    let b = e[1]
+    n.lose_next()
+    n.send(a, b, bytes(1))
+    n.send(a, b, bytes(2))
+    n.advance_to(1000)
+    assert n.pending(b) == 1
+    assert is_bytes(n.poll(b), 2)
+    assert n.stats.sent == 2 && n.stats.delivered == 1 && n.stats.lost == 1
+}
+
+test "a duplicated datagram arrives twice, whole, and only the copy is counted extra" {
+    let (n, e) = endpoints(2)
+    let a = e[0]
+    let b = e[1]
+    n.duplicate_next()
+    n.send(a, b, bytes(7))
+    n.send(a, b, bytes(8))
+    n.advance_to(1000)
+    assert n.pending(b) == 3
+    assert is_bytes(n.poll(b), 7)
+    assert is_bytes(n.poll(b), 7)
+    assert is_bytes(n.poll(b), 8)
+    assert n.stats.delivered == 3 && n.stats.duplicated == 1
+}
+
+test "a cut link loses everything between two endpoints until it is restored (reconnection)" {
+    let (n, e) = endpoints(3)
+    let a = e[0]
+    let b = e[1]
+    let c = e[2]
+    n.link_down(a, b)
+    n.send(a, b, bytes(1))
+    n.send(b, a, bytes(2))
+    n.send(c, a, bytes(3))
+    n.advance_to(1000)
+    assert n.pending(a) == 1 && n.pending(b) == 0
+    assert is_bytes(n.poll(a), 3)
+    assert n.stats.lost == 2
+    n.link_up()
+    n.send(a, b, bytes(4))
+    n.advance_to(1000)
+    assert is_bytes(n.poll(b), 4)
+    assert n.stats.lost == 2 && n.stats.delivered == 2
+}
+
+test "a full inbox drops the datagram and counts it; draining makes room again (saturation)" {
+    let (n, e) = endpoints(2)
+    let a = e[0]
+    let b = e[1]
+    n.set_capacity(b, 2)
+    for i in 1..5 {
+        n.send(a, b, [i.to_u8()])
+    }
+    n.advance_to(1000)
+    assert n.pending(b) == 2
+    assert n.stats.delivered == 2 && n.stats.overflowed == 2
+    assert is_one(n.poll(b), 1)
+    n.send(a, b, [9])
+    n.advance_to(1000)
+    assert n.pending(b) == 2
+    assert n.stats.overflowed == 2
+    // Unlimited again.
+    n.set_capacity(b, 0)
+    n.send(a, b, [5])
+    n.send(a, b, [6])
+    n.advance_to(1000)
+    assert n.pending(b) == 4
+}
+
+test "a datagram to an endpoint that does not exist is unreachable" {
+    let (n, e) = endpoints(1)
+    let a = e[0]
+    assert a == 1
+    n.send(a, 99, bytes(1))
+    n.advance_to(1000)
+    assert n.stats.unreachable == 1 && n.stats.sent == 0 && n.on_wire() == 0
+}
+
+test "random losses: what survives arrives whole, once each, in order per sender, and every datagram is accounted for" (seed: u64, mut t: std.Tape) {
+    let (n, e) = endpoints(3)
+    let a = e[0]
+    let c = e[1]
+    let b = e[2]
+    let count = 20 + t.pick(40)
+    for i in 0..count {
+        let tag = i.to_u8()
+        // About a third of the datagrams die; the tape decides which.
+        let die_a = t.pick(3) == 0
+        let die_c = t.pick(3) == 0
+        if die_a {
+            n.lose_next()
+        }
+        n.send(a, b, [1, tag])
+        if die_c {
+            n.lose_next()
+        }
+        n.send(c, b, [2, tag])
+    }
+    n.advance_to(1000)
+    let seen_a: u64 = 0
+    let seen_c: u64 = 0
+    let last_a: u64 = 0
+    let last_c: u64 = 0
+    let more = true
+    while more {
+        match n.poll(b) {
+            .Some(v) => {
+                assert v.len() == 2
+                let tag = v[1].to_u64()
+                if v[0] == 1 {
+                    assert tag >= last_a
+                    last_a = tag
+                    seen_a += 1
+                } else {
+                    assert v[0] == 2
+                    assert tag >= last_c
+                    last_c = tag
+                    seen_c += 1
+                }
+            },
+            .None => more = false,
+        }
+    }
+    assert n.stats.sent == 2 * count
+    assert n.stats.delivered == seen_a + seen_c
+    assert n.stats.delivered + n.stats.lost == n.stats.sent
+    assert n.stats.duplicated == 0 && n.stats.overflowed == 0 && n.stats.unreachable == 0
+    assert n.on_wire() == 0
+}
