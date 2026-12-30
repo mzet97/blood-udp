@@ -115,7 +115,11 @@ n.stats.delivered                         // sent, delivered, lost, duplicated, 
   loopback: the send succeeds and nothing arrives. Measured with `examples/probes/mtu.blood`,
   1472 octets cross and 1473 do not (WSL2 in mirrored mode routes `127.0.0.1` through an
   interface with MTU 1500). Any network with MTU 1500 has the same limit, so a protocol that
-  sends larger messages must fragment them itself.
+  sends larger messages must fragment them itself. The limit is the interface's, not the
+  address's: `examples/probes/burst.blood` (`BLOOD_PROBE_ADDR=<address>`) sends datagrams of
+  1472 to 65000 octets — alone, three back to back, three read 200 ms late — and on
+  `10.255.255.254`, delivered on `lo` (MTU 65536), every size crosses five times out of five,
+  while on `127.0.0.1` nothing above 1472 does.
 - Datagrams from two different sockets may arrive in any order relative to each other; the
   order within one socket is kept.
 - **Consumers must grant host capabilities.** This package uses `std.sys.Net`, `std.sys.Poll`
@@ -143,8 +147,8 @@ blood build blood_udp_examples.main -o /tmp/udp_example && /tmp/udp_example
 ```
 
 `examples/probes/` holds the compiled platform probes whose output is recorded in the
-BloodDDS project: bytes and clock, UDP semantics, non-blocking poll, multicast, port reuse and
-the largest datagram that crosses the loopback.
+BloodDDS project: bytes and clock, UDP semantics, non-blocking poll, multicast, port reuse, the largest datagram that crosses
+the loopback, and the burst of large datagrams on one address (`burst.blood`, `BLOOD_PROBE_ADDR`).
 
 ## License
 

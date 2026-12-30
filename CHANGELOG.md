@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `examples/probes/burst.blood`: datagrams of 1472 to 65000 octets - alone, three back to back,
+  three read 200 ms late - sent from one address to another on the host (`BLOOD_PROBE_ADDR`),
+  and what crossed. On `10.255.255.254` (`lo`, MTU 65536) every size crosses; on `127.0.0.1`
+  (`loopback0`, MTU 1500) nothing above 1472 does. The library is unchanged.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
