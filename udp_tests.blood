@@ -169,3 +169,103 @@ test "joining a multicast group on loopback receives datagrams sent to the group
         assert packets[0].from.text() == "127.0.0.1:${std.sys.Net.local_port(tx)?}"
     }
 }
+
+/// Datagram `i` as the seeded test sends it: `i` in little-endian, then a pattern that
+/// depends on `i` so a datagram is never confused with its neighbours.
+fn shaped(i: u64, len: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push((i & 0xff).to_u8())
+    bytes.push(((i >> 8) & 0xff).to_u8())
+    bytes.push(((i >> 16) & 0xff).to_u8())
+    bytes.push(((i >> 24) & 0xff).to_u8())
+    let k: u64 = 4
+    while k < len {
+        bytes.push(((i * 13 + k) & 0xff).to_u8())
+        k += 1
+    }
+    bytes
+}
+
+fn index_of(view: [u8]) -> u64 {
+    view[0].to_u64() | view[1].to_u64() << 8 | view[2].to_u64() << 16 | view[3].to_u64() << 24
+}
+
+test "random datagrams from two senders arrive whole, once each, in order per sender" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Host } {
+        let rx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb(), 0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let tx_a = std.sys.bind_udp(std.sys.SocketAddr.v4(lb(), 0))?
+        defer std.sys.Net.close_quiet(move tx_a)
+        let tx_b = std.sys.bind_udp(std.sys.SocketAddr.v4(lb(), 0))?
+        defer std.sys.Net.close_quiet(move tx_b)
+        std.sys.Net.set_nonblocking(rx, true)?
+        let dest = std.sys.SocketAddr.v4(lb(), std.sys.Net.local_port(rx)?)
+        let port_a = std.sys.Net.local_port(tx_a)?
+        let port_b = std.sys.Net.local_port(tx_b)?
+        // at most 32 datagrams of at most 1403 octets: they all fit the 65536-octet buffer,
+        // and stay under 1473 octets, above which this host's loopback drops UDP silently
+        // (probe_mtu; BloodDDS docs/environment.md ENV-17)
+        let count = 1 + t.pick(32)
+        let lengths: Vec<u64> = []
+        let from_b: Vec<bool> = []
+        let i: u64 = 0
+        while i < count {
+            let len = 4 + t.pick(1400)
+            let other = t.pick(2) == 1
+            let bytes = shaped(i, len)
+            let _ = if other { std.sys.Net.send_to(tx_b, dest, bytes)? } else { std.sys.Net.send_to(tx_a, dest, bytes)? }
+            lengths.push(len)
+            from_b.push(other)
+            i += 1
+        }
+        let buf = std.bytes.Bytes.with_capacity(65536)
+        let packets: Vec<blood_udp.Packet> = []
+        assert receive(rx, mut buf, 65507, count, mut packets)? == 0
+        assert packets.len() == count
+        // Datagrams from two senders may arrive in any order relative to each other (observed
+        // on this host's loopback); what UDP keeps is order per sender. So: every datagram
+        // once, whole, from its sender, and in order within each sender.
+        let seen: Vec<bool> = []
+        let s: u64 = 0
+        while s < count {
+            seen.push(false)
+            s += 1
+        }
+        let offset: u64 = 0
+        let last_a: Option<u64> = .None
+        let last_b: Option<u64> = .None
+        let got_a: u64 = 0
+        let got_b: u64 = 0
+        for p in packets {
+            // datagrams sit back to back in the buffer, in arrival order
+            assert p.offset == offset
+            offset += p.len
+            let view = data(buf, p)
+            let idx = index_of(view)
+            assert idx < count
+            assert seen[idx] == false
+            seen[idx] = true
+            assert p.len == lengths[idx]
+            assert std.bytes.eq(view, shaped(idx, lengths[idx]))
+            if from_b[idx] {
+                match last_b {
+                    .Some(prev) => assert idx > prev,
+                    .None => (),
+                }
+                last_b = .Some(idx)
+                got_b += 1
+                assert p.from.port() == port_b
+            } else {
+                match last_a {
+                    .Some(prev) => assert idx > prev,
+                    .None => (),
+                }
+                last_a = .Some(idx)
+                got_a += 1
+                assert p.from.port() == port_a
+            }
+        }
+        assert got_a + got_b == count
+        assert buf.len() == offset
+    }
+}

@@ -1,0 +1,77 @@
+// What is the largest UDP datagram that crosses the loopback of this host? Sends one
+// datagram per size and waits briefly for each. A datagram lost here is lost silently: the
+// send succeeds and nothing arrives, which is what IP fragmentation being refused looks like
+// from a socket. Observed results are recorded in BloodDDS `docs/environment.md` (ENV-17).
+
+namespace blood_udp_examples.probe_mtu
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+fn sized(len: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        bytes.push((i & 0xff).to_u8())
+        i += 1
+    }
+    bytes
+}
+
+/// Sends one datagram of `len` octets and waits up to 150 ms for it.
+fn crosses(tx: std.os.Fd, rx: std.os.Fd, dest: std.sys.SocketAddr, len: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let sent = std.sys.Net.send_to(tx, dest, sized(len))?
+    if sent != len {
+        return false
+    }
+    let reactor = blood_udp.Reactor.open()?
+    defer blood_udp.Reactor.close(mut reactor)
+    blood_udp.Reactor.watch(mut reactor, rx, 1)?
+    let deadline = std.sys.Clock.now() + 150_000_000
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let packets: Vec<blood_udp.Packet> = []
+    while std.sys.Clock.now() < deadline {
+        let left = deadline - std.sys.Clock.now()
+        let n = blood_udp.Reactor.wait(mut reactor, .Some(left))?
+        if n > 0 {
+            let _ = blood_udp.recv_all(rx, mut buf, 65507, mut packets)?
+            if packets.len() > 0 {
+                // the buffer is reused per size: start the next one clean
+                let rest: Vec<blood_udp.Packet> = []
+                let _ = blood_udp.recv_all(rx, mut buf, 65507, mut rest)?
+                buf.clear()
+                return packets.len() == 1 && packets[0].len == len
+            }
+        }
+    }
+    false
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let lb = std.sys.Ipv4Addr.LOCALHOST
+        let rx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb, 0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.v4(lb, 0))?
+        defer std.sys.Net.close_quiet(move tx)
+        std.sys.Net.set_nonblocking(rx, true)?
+        let dest = std.sys.SocketAddr.v4(lb, std.sys.Net.local_port(rx)?)
+        let sizes: [u64; 9] = [1000, 1400, 1471, 1472, 1473, 1500, 2000, 8000, 65507]
+        let largest: u64 = 0
+        for len in sizes {
+            let ok = crosses(tx, rx, dest, len)?
+            if ok && len > largest {
+                largest = len
+            }
+            say("mtu size=$len crosses=${ok}")?
+        }
+        say("mtu largest_unfragmented_loopback=$largest")?
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("probe_mtu: $e")
+            1u8
+        },
+    }
+}

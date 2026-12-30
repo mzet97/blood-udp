@@ -7,9 +7,10 @@ timers with one `Poll` — pure Blood, `std` only, no C code, no FFI. Sending an
 
 ## Status
 
-The live transport is implemented and tested on real loopback sockets (5 tests, none of them
-sleeping). The in-memory transport with programmable failures is planned. Pre-alpha: the API
-can change until 1.0. See [CHANGELOG.md](CHANGELOG.md).
+The live transport is implemented and tested on real loopback sockets (6 tests, none of them
+sleeping: five on fixed scenarios, one seeded over random datagram sizes and senders). The
+in-memory transport with programmable failures is planned. Pre-alpha: the API can change
+until 1.0. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
@@ -76,6 +77,17 @@ for i in 0..n {
   with `EADDRINUSE`, even when the first holder set the flag. Sockets that must share a port
   on one host (multicast discovery next to another implementation) cannot; use distinct ports.
 - `std.sys.Net.join_multicast_v4` works on Linux, including on the loopback interface.
+- A UDP datagram that does not fit one IP packet is dropped **silently** on this host's
+  loopback: the send succeeds and nothing arrives. Measured with `examples/probes/mtu.blood`,
+  1472 octets cross and 1473 do not (WSL2 in mirrored mode routes `127.0.0.1` through an
+  interface with MTU 1500). Any network with MTU 1500 has the same limit, so a protocol that
+  sends larger messages must fragment them itself.
+- Datagrams from two different sockets may arrive in any order relative to each other; the
+  order within one socket is kept.
+- **Consumers must grant host capabilities.** This package uses `std.sys.Net`, `std.sys.Poll`
+  and `std.sys.Clock`, so a dependent declares
+  `Dep { name: "blood_udp", source: …, caps: [.Net, .Clock] }` and then runs `blood pkg lock`:
+  the grant is recorded in `package.lock`, and `blood check` refuses the dependency until it is.
 
 ## Not yet
 
@@ -92,11 +104,13 @@ The tests bind ephemeral loopback ports.
 blood check
 blood lint
 blood test
+blood test --seeds 0:64
 blood build blood_udp_examples.main -o /tmp/udp_example && /tmp/udp_example
 ```
 
 `examples/probes/` holds the compiled platform probes whose output is recorded in the
-BloodDDS project: bytes and clock, UDP semantics, non-blocking poll, multicast and port reuse.
+BloodDDS project: bytes and clock, UDP semantics, non-blocking poll, multicast, port reuse and
+the largest datagram that crosses the loopback.
 
 ## License
 
