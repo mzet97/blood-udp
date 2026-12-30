@@ -1,0 +1,119 @@
+// Large datagrams on one address of this host: does each size cross when sent alone, and do
+// they cross when three go back to back — the way an RTPS writer sends a large sample — read
+// at once and read late? The address comes from BLOOD_PROBE_ADDR (default 10.255.255.254);
+// probe_mtu measured 127.0.0.1. A datagram lost here is lost silently: the send succeeds and
+// nothing arrives. Observed results are recorded in BloodDDS `docs/environment.md`.
+
+namespace blood_udp_examples.probe_burst
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+fn sized(len: u64, tag: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0
+    while i < len {
+        bytes.push(((i & 0xff) ^ tag.to_u64()).to_u8())
+        i += 1
+    }
+    bytes
+}
+
+/// Sends `count` datagrams of `len` octets back to back, each tagged by its position.
+fn burst(tx: std.os.Fd, dest: std.sys.SocketAddr, len: u64, count: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < count {
+        let sent = std.sys.Net.send_to(tx, dest, sized(len, i.to_u8()))?
+        if sent != len {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Reads what arrived within `wait_ns`, after a pause of `delay_ns`: how many, and their lengths.
+fn collect(rx: std.os.Fd, delay_ns: u64, wait_ns: u64) -> (u64, Vec<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + delay_ns
+    while std.sys.Clock.now() < end {
+        let left = end - std.sys.Clock.now()
+        let _ = std.sys.Clock.sleep(std.time.nanos(left))
+    }
+    let reactor = blood_udp.Reactor.open()?
+    defer blood_udp.Reactor.close(mut reactor)
+    blood_udp.Reactor.watch(mut reactor, rx, 1)?
+    let deadline = std.sys.Clock.now() + wait_ns
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let lengths: Vec<u64> = []
+    while std.sys.Clock.now() < deadline {
+        let left = deadline - std.sys.Clock.now()
+        let n = blood_udp.Reactor.wait(mut reactor, .Some(left))?
+        if n > 0 {
+            let packets: Vec<blood_udp.Packet> = []
+            let _ = blood_udp.recv_all(rx, mut buf, 65507, mut packets)?
+            for p in packets {
+                lengths.push(p.len)
+            }
+        }
+    }
+    (lengths.len(), lengths)
+}
+
+fn text(lengths: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for l in lengths {
+        parts.push("$l")
+    }
+    std.text.join(parts, ",")
+}
+
+/// One measurement: `count` datagrams of `len` octets, read after `delay_ns`; returns the text of the outcome.
+fn measure(tx: std.os.Fd, rx: std.os.Fd, dest: std.sys.SocketAddr, len: u64, count: u64, delay_ns: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if !burst(tx, dest, len, count)? {
+        return "send short"
+    }
+    let (got, lengths) = collect(rx, delay_ns, 400000000)?
+    let line = "$got/$count [${text(lengths)}]"
+    line
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    try {
+        let parsed: Result<std.sys.Ipv4Addr, std.Malformed> = try { std.sys.Ipv4Addr.parse(std.sys.Env.var("BLOOD_PROBE_ADDR") ?? "10.255.255.254")? }
+        let addr = match parsed {
+            .Ok(a) => a,
+            .Err(_) => std.sys.Ipv4Addr.LOCALHOST,
+        }
+        let rx = std.sys.bind_udp(std.sys.SocketAddr.v4(addr, 0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.v4(addr, 0))?
+        defer std.sys.Net.close_quiet(move tx)
+        std.sys.Net.set_nonblocking(rx, true)?
+        let dest = std.sys.SocketAddr.v4(addr, std.sys.Net.local_port(rx)?)
+        say("burst address=$addr")?
+        let sizes: [u64; 7] = [1472, 5100, 13220, 13524, 13536, 40000, 65000]
+        let repeats: u64 = 5
+        for len in sizes {
+            let alone: Vec<str> = []
+            let triple: Vec<str> = []
+            let late: Vec<str> = []
+            let r: u64 = 0
+            while r < repeats {
+                alone.push(measure(tx, rx, dest, len, 1, 0)?)
+                triple.push(measure(tx, rx, dest, len, 3, 0)?)
+                late.push(measure(tx, rx, dest, len, 3, 200000000)?)
+                r += 1
+            }
+            say("size=$len alone=${std.text.join(alone, " ")}")?
+            say("size=$len triple=${std.text.join(triple, " ")}")?
+            say("size=$len triple-read-200ms-late=${std.text.join(late, " ")}")?
+        }
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("probe_burst: $e")
+            1u8
+        },
+    }
+}
